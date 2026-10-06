@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: leadrecovery_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: pytest
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/leadrecovery_test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose up and smoke test
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 60); do curl -fs localhost:8000/readyz && break; sleep 2; done
+          curl -fs localhost:8000/docs > /dev/null
+          curl -fs -X POST localhost:8000/api/v1/webhooks/leads \
+            -H 'X-API-Key: demo-key-business-001' -H 'Content-Type: application/json' \
+            -d '{"event_id":"ci_1","data":{"lead_id":"ci_lead","customer":{"name":"Arun Kumar","phone":"+919876543210"},"lead":{"source":"whatsapp","status":"contacted"},"conversation":[{"role":"customer","message":"What is the pricing for 50 users?"}]}}'
+          for i in $(seq 1 30); do
+            curl -fs localhost:8000/api/v1/leads/ci_lead/analysis -H 'X-API-Key: demo-key-business-001' && exit 0
+            sleep 1
+          done
+          docker compose logs; exit 1
+      - name: Tests inside the image
+        run: |
+          docker compose exec -T db psql -U postgres -c 'CREATE DATABASE leadrecovery_test'
+          docker compose run --rm -e TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@db:5432/leadrecovery_test api pytest
