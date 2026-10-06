@@ -315,7 +315,17 @@ CI (GitHub Actions) runs ruff + pytest against a Postgres service, then builds t
 
 `python -m evals.run_live --runs 3` runs cases A-D through the same prompt, validation and rules against the configured live model. Case E does not involve the LLM and is covered by the test suite.
 
-_Results pending: the live run has not been recorded yet._
+Actual run on 2026-10-07 (OpenRouter `openrouter/free` router; it served e.g. `nvidia/nemotron-3.5-lightning:free`), 3 runs per case:
+
+```text
+Case  Result  Details
+A     PASS    3/3  score=85 high/purchase/send_pricing
+B     PASS    3/3  score=30 low/information/send_info
+C     PASS    3/3  score=72 high/purchase/schedule_demo
+D     PASS    3/3  score=0 low/opt_out/none   (deterministic, LLM not called)
+```
+
+Free-tier routing picks the underlying model, so results can vary between runs. Each stored analysis records the exact `model` that answered.
 
 ## Deployment
 
