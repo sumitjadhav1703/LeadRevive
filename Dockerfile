@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /srv
 
 COPY requirements.txt requirements-dev.txt ./
+# Dev deps (pytest, ruff) are included so the suite can run inside the image (CI does this).
 RUN pip install --no-cache-dir -r requirements-dev.txt
 
 COPY . .

@@ -55,7 +55,7 @@ def build_analysis_prompt(req: AnalyzeRequest, inactive: int | None) -> str:
     }
     conversation = json.dumps([m.model_dump() for m in req.conversation], ensure_ascii=False)
     return (
-        f"Lead metadata:\n{json.dumps(header, ensure_ascii=False)}\n\n"
+        f"<lead_metadata>{_escape(json.dumps(header, ensure_ascii=False))}</lead_metadata>\n"
         f"<conversation>{_escape(conversation)}</conversation>"
     )
 
@@ -110,9 +110,11 @@ def analyze_lead(
 
     # 2. duplicate-analysis prevention
     ihash = rules.input_hash(req, settings.prompt_version, provider.model, inactive)
-    if use_cache and (cached := repo.cached_analysis(lead.id, ihash)):
+    # Reuse only the *latest* analysis, so GET /analysis always reflects the newest input.
+    latest = repo.latest_analysis(lead.id)
+    if use_cache and latest is not None and latest.input_hash == ihash:
         db.commit()
-        return cached, True
+        return latest, True
     db.commit()  # release locks before the slow LLM call
 
     # 3. LLM judgment (validated + one repair), then deterministic rules
@@ -124,6 +126,13 @@ def analyze_lead(
         retries=settings.llm_sync_max_retries if retries is None else retries,
     )
     final = rules.apply_rules(llm, req, inactive)
+    # 6. a validated model opt-out flag is persisted too (it can only make things safer)
+    if final["do_not_contact"]:
+        repo.record_opt_out(req.customer.phone, "llm_flag")
+    # Re-check under the phone lock: a STOP may have been recorded while the LLM ran.
+    repo.lock_phone(req.customer.phone)
+    if repo.is_opted_out(req.customer.phone):
+        final = {**rules.OPT_OUT_RESULT}
     row = repo.add_analysis(
         lead_id=lead.id,
         job_id=job_id,
@@ -228,12 +237,19 @@ def generate_follow_up(
     if not body.send:
         return response
 
-    # Send-time guard: lock the lead row (analysis upserts take the same lock) and re-check.
-    repo.lock_lead(lead.id)
+    # Send-time guard: lock the lead row and the per-phone opt-out lock, then re-check
+    # against the *current* state, not the state read before the LLM call.
+    lead = repo.lock_lead(lead.id)
+    repo.lock_phone(lead.phone)
     latest = repo.latest_analysis(lead.id)
     if repo.is_opted_out(lead.phone) or (latest is not None and latest.do_not_contact):
         db.rollback()
         raise _opted_out_error()
+    if lead.status in ("won", "lost") or latest is None or latest.id != analysis.id:
+        db.rollback()
+        raise AppError(
+            409, "lead_changed", "The lead changed while drafting; request the follow-up again."
+        )
     provider_msg_id = messenger.send(
         channel=analysis.follow_up_channel, destination=lead.phone, body=draft.message
     )
@@ -280,6 +296,10 @@ def accept_webhook(
             raise AppError(409, "conflict", "Event exists without a job.")
         return job, True
     job = repo.add_job(event_id, get_settings().queue_max_attempts)
+    # Record a STOP immediately, in the same transaction, so a send cannot slip through
+    # while the job waits in the queue.
+    if opt_out_message := rules.detect_opt_out(body.data):
+        repo.record_opt_out(body.data.customer.phone, opt_out_message)
     db.commit()
     log.info("webhook accepted", extra={"job_id": job.id, "event_key": key[:80]})
     return job, False

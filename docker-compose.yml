@@ -5,7 +5,6 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: leadrecovery
-    ports: ["5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d leadrecovery"]
@@ -18,6 +17,7 @@ services:
     env_file: [{path: .env, required: false}]
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/leadrecovery
+      # Public demo keys for LOCAL use only; set DEMO_TENANTS to random keys anywhere else.
       DEMO_TENANTS: ${DEMO_TENANTS:-business_001:demo-key-business-001,business_002:demo-key-business-002}
     ports: ["8000:8000"]
     depends_on:

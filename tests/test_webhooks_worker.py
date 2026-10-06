@@ -73,7 +73,7 @@ def test_same_event_id_in_different_tenants_is_not_a_duplicate(client):
     assert client.get(f"/api/v1/jobs/{a['job_id']}", headers=B).status_code == 404
 
 
-def test_concurrent_identical_webhooks_create_exactly_one_job():
+def test_ten_parallel_identical_webhooks_create_exactly_one_job():
     def send(_):
         with TestClient(app) as c:
             return c.post(URL, json=event("evt_race"), headers={"X-API-Key": KEY_A}).json()
@@ -158,3 +158,71 @@ def test_stuck_running_job_is_reclaimed(client):
     assert worker.run_once(MockProvider()) is True
     status = job_status(client, job_id)
     assert status["status"] == "succeeded" and status["attempts"] == 2
+
+
+def test_concurrent_duplicate_blocks_on_unique_index_then_returns_existing_job(client):
+    """Deterministic race: an uncommitted insert of the same event holds the unique index;
+    the HTTP request must wait for it and then report a duplicate (never a second job)."""
+    import threading
+
+    from sqlalchemy import select
+
+    from app.db import Tenant
+    from app.repositories import TenantRepo
+
+    holder = SessionLocal()
+    tenant_id = holder.scalar(select(Tenant.id).where(Tenant.name == "business_001"))
+    repo = TenantRepo(holder, tenant_id)
+    event_id = repo.insert_event_once("evt_held", "lead.updated", event("evt_held"))
+    held_job = repo.add_job(event_id, 5)
+    holder.flush()  # uncommitted: other transactions block on the unique index
+
+    result = {}
+    t = threading.Thread(
+        target=lambda: result.update(client.post(URL, json=event("evt_held"), headers=A).json())
+    )
+    t.start()
+    t.join(timeout=1)
+    assert t.is_alive()  # the request is blocked by the in-flight insert
+    holder.commit()
+    holder.close()
+    t.join(timeout=5)
+    assert result == {"job_id": held_job.id, "duplicate": True, "status": "queued"}
+    assert count("jobs") == 1
+
+
+def test_reclaimed_job_without_attempts_left_fails(client):
+    job_id = client.post(URL, json=event(), headers=A).json()["job_id"]
+    with SessionLocal() as db:
+        db.execute(
+            update(Job)
+            .where(Job.id == job_id)
+            .values(status="running", attempts=5, locked_at=utcnow() - timedelta(hours=1))
+        )
+        db.commit()
+    assert worker.claim_job() is None
+    status = job_status(client, job_id)
+    assert status["status"] == "failed" and "visibility timeout" in status["last_error"]
+
+
+def test_corrupt_payload_fails_without_retry(client):
+    from app.db import WebhookEvent
+
+    job_id = client.post(URL, json=event(), headers=A).json()["job_id"]
+    with SessionLocal() as db:
+        db.execute(update(WebhookEvent).values(payload={"data": {"lead_id": ""}}))
+        db.commit()
+    provider = MockProvider()
+    worker.run_once(provider)
+    status = job_status(client, job_id)
+    assert status["status"] == "failed" and status["attempts"] == 1
+    assert provider.call_count == 0
+
+
+def test_double_run_of_same_job_stores_one_analysis(client):
+    client.post(URL, json=event(), headers=A)
+    job = worker.claim_job()
+    worker.run_job(job, MockProvider())
+    worker.run_job(job, MockProvider())  # e.g. a slow worker finishing after a reclaim
+    assert count("lead_analyses") == 1
+    assert job_status(client, job.id)["status"] == "succeeded"

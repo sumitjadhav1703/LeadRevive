@@ -4,7 +4,7 @@ TenantRepo is constructed with the *authenticated* tenant id and every query it 
 filters on that id, so callers cannot forget the tenant filter.
 """
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -53,18 +53,6 @@ class TenantRepo:
             .limit(1)
         )
 
-    def cached_analysis(self, lead_pk: str, input_hash: str) -> LeadAnalysis | None:
-        return self.db.scalar(
-            select(LeadAnalysis)
-            .where(
-                LeadAnalysis.tenant_id == self.tenant_id,
-                LeadAnalysis.lead_id == lead_pk,
-                LeadAnalysis.input_hash == input_hash,
-            )
-            .order_by(LeadAnalysis.created_at.desc())
-            .limit(1)
-        )
-
     def add_analysis(self, **fields) -> LeadAnalysis:
         row = LeadAnalysis(tenant_id=self.tenant_id, **fields)
         self.db.add(row)
@@ -80,7 +68,19 @@ class TenantRepo:
             is not None
         )
 
+    def lock_phone(self, phone: str) -> None:
+        """Transaction-scoped advisory lock per (tenant, phone).
+
+        Taken by every opt-out write and by every re-check that must not race with one,
+        so leads sharing a phone number are serialized too. Released at commit/rollback.
+        """
+        self.db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+            {"k": f"{self.tenant_id}:{phone}"},
+        )
+
     def record_opt_out(self, phone: str, reason: str) -> None:
+        self.lock_phone(phone)
         self.db.execute(
             insert(OptOut)
             .values(tenant_id=self.tenant_id, phone=phone, reason=reason[:200])
@@ -133,9 +133,10 @@ class TenantRepo:
         return row
 
     def lock_lead(self, lead_pk: str) -> Lead | None:
-        """Row lock that serializes a send with a concurrent analysis recording an opt-out."""
+        """Row lock + fresh read of the lead (status/phone may have changed meanwhile)."""
         return self.db.scalar(
             select(Lead)
             .where(Lead.tenant_id == self.tenant_id, Lead.id == lead_pk)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )

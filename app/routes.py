@@ -31,6 +31,10 @@ def _llm_errors(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except LLMUnavailable as e:
+        if not e.retryable:
+            raise AppError(
+                502, "llm_provider_error", "The AI provider rejected the request."
+            ) from e
         raise AppError(
             503, "llm_unavailable", "The AI provider is unavailable. Retry later.", retry_after=10
         ) from e

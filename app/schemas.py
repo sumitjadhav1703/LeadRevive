@@ -37,10 +37,18 @@ Channel = Literal["whatsapp", "sms", "none"]
 # ---------- requests ----------
 
 
+def _no_nul(v: str) -> str:
+    if "\x00" in v:
+        raise ValueError("NUL characters are not allowed")
+    return v
+
+
 class Customer(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=200)
     phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$", description="E.164, e.g. +919876543210")
+
+    _check_name = field_validator("name")(_no_nul)
 
 
 class LeadInfo(BaseModel):
@@ -49,6 +57,8 @@ class LeadInfo(BaseModel):
     status: LeadStatus
     created_at: datetime | None = None
     last_contacted_at: datetime | None = None
+
+    _check_source = field_validator("source")(_no_nul)
 
     @field_validator("created_at", "last_contacted_at")
     @classmethod
@@ -69,6 +79,8 @@ class Message(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["customer", "agent", "system"]
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+
+    _check_message = field_validator("message")(_no_nul)
 
 
 class AnalyzeRequest(BaseModel):
@@ -125,6 +137,7 @@ class WebhookRequest(BaseModel):
 # ---------- LLM contract (untrusted until validated) ----------
 
 _PLACEHOLDER = re.compile(r"\{[^}]*\}|\[[^\]]*\]|<[^>]*>")
+_CONTACT = re.compile(r"https?://|www\.|\S+@\S+\.\w+|\+?\d[\d\s-]{7,}\d", re.IGNORECASE)
 _MONEY = re.compile(r"[$€£₹]|\b(rs\.?|inr|usd|eur)\s*\d|\d+\s*%", re.IGNORECASE)
 
 
@@ -137,6 +150,8 @@ def check_follow_up_text(text: str | None) -> str | None:
         return None
     if _PLACEHOLDER.search(text):
         raise ValueError("follow-up message contains a template placeholder")
+    if _CONTACT.search(text):
+        raise ValueError("follow-up message must not contain links, emails or phone numbers")
     if _MONEY.search(text):
         raise ValueError("follow-up message must not quote prices or discounts")
     return text

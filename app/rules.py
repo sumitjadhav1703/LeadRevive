@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 from datetime import datetime
 
 from app.config import get_settings
@@ -10,22 +11,30 @@ from app.schemas import AnalyzeRequest, LLMAnalysis
 
 # ---------- opt-out ----------
 
-# A sentence that is exactly one of these (after removing punctuation/"please") is an opt-out.
+# A sentence/clause that is exactly one of these (ignoring filler such as "please" or "now")
+# is an opt-out. Over-matching is the safe direction for a do-not-contact rule.
 OPT_OUT_KEYWORDS = {"stop", "stop all", "unsubscribe", "cancel", "end", "quit", "opt out", "optout"}
+FILLER_WORDS = {"please", "pls", "now", "it", "thanks", "thank", "you", "ok", "okay", "just", "no"}
 # Explicit phrases anywhere in a customer message.
 OPT_OUT_PHRASES = re.compile(
     r"\b("
-    r"(do not|don'?t|dont|never) (message|text|contact|call|email|whatsapp) me"
-    r"|stop (messaging|texting|contacting|calling|emailing) me"
-    r"|remove me from"
+    r"(do not|don'?t|dont|never) (message|text|contact|call|email|whatsapp|spam) (me|us)"
+    r"|(stop|quit) (messaging|texting|contacting|calling|emailing|sending|spamming)"
+    r"|remove me\b"
+    r"|take me off"
     r"|leave me alone"
+    r"|no more (messages|texts|calls|emails)"
     r"|unsubscribe"
+    r"|opt(-| )?out"
     r"|opt me out"
     r")\b"
 )
 
 
 def _normalize(text: str) -> str:
+    # NFKC folds full-width letters; dropping format chars (Cf) defeats zero-width splitting.
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
     return re.sub(r"\s+", " ", text.lower().replace("’", "'")).strip()
 
 
@@ -42,10 +51,13 @@ def detect_opt_out(req: AnalyzeRequest) -> str | None:
         text = _normalize(msg.message)
         if OPT_OUT_PHRASES.search(text):
             return msg.message
-        for sentence in re.split(r"[.!?\n;]+", text):
-            words = re.sub(r"[^a-z' ]", " ", sentence).split()
-            if words and words[0] == "please":
+        for clause in re.split(r"[.!?\n;,]+", text):
+            words = re.sub(r"[^a-z' ]", " ", clause).split()
+            while words and words[0] in FILLER_WORDS:
                 words = words[1:]
+            while words and words[-1] in FILLER_WORDS:
+                words = words[:-1]
+            words = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]  # "stop stop"
             if " ".join(words) in OPT_OUT_KEYWORDS:
                 return msg.message
     return None

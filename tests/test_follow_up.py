@@ -84,3 +84,27 @@ def test_invalid_follow_up_output_returns_502(client, provider):
     provider.script = ['{"message": "Hi {name}, 50% off!"}', '{"message": ""}']
     r = client.post(URL, json={}, headers=A)
     assert r.status_code == 502
+
+
+def test_stop_webhook_blocks_send_before_worker_runs(client, messenger):
+    analyze(client, "What is the pricing?")
+    body = {"event_id": "evt_stop", "data": payload("STOP")}
+    assert client.post("/api/v1/webhooks/leads", json=body, headers=A).status_code == 202
+    r = client.post(URL, json={"send": True}, headers=A)  # worker has not run yet
+    assert r.status_code == 409 and r.json()["error"]["code"] == "lead_opted_out"
+    assert len(messenger.sent) == 0
+
+
+def test_opt_out_during_analysis_llm_call_wins(client, provider):
+    original = provider.generate
+
+    def opt_out_while_analyzing(**kw):
+        with SessionLocal() as db:
+            tenant = db.query(Tenant).filter_by(name="business_001").one()
+            TenantRepo(db, tenant.id).record_opt_out("+919876543210", "STOP")
+            db.commit()
+        return original(**kw)
+
+    provider.generate = opt_out_while_analyzing
+    r = client.post("/api/v1/leads/analyze", json=payload("What is the pricing?"), headers=A)
+    assert r.json()["do_not_contact"] is True and r.json()["follow_up_message"] is None

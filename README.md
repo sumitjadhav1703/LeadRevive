@@ -79,7 +79,7 @@ evals/run_live.py  cases A-D against a real LLM
 |---|---|---|
 | `tenants` | businesses | `UNIQUE(name)`, `UNIQUE(api_key_hash)` |
 | `leads` | latest lead + conversation snapshot (JSONB) | `UNIQUE(tenant_id, external_id)` |
-| `lead_analyses` | every analysis (history kept; "latest" = newest) | `UNIQUE(job_id)`, idx `(tenant_id, lead_id, created_at)`, idx `(tenant_id, input_hash)` |
+| `lead_analyses` | every analysis (history kept; "latest" = newest) | `UNIQUE(job_id)`, idx `(tenant_id, lead_id, created_at)` |
 | `webhook_events` | received events | **`UNIQUE(tenant_id, event_key)`** |
 | `jobs` | durable queue | `UNIQUE(event_id)`, idx `(status, run_at)` |
 | `opt_outs` | do-not-contact list | `UNIQUE(tenant_id, phone)` |
@@ -197,7 +197,7 @@ Webhook event key precedence: `event_id` in the body, then the `Idempotency-Key`
 
 - **Provider abstraction.** `LLMProvider` is a one-method protocol (`generate(system_prompt, user_prompt, timeout)`). It has two implementations:
   - `MockProvider`: deterministic and content-aware (pricing + team size → high/purchase, "what does it do" → low/information, demo/call → schedule action). It counts calls. Tests and the default config use it, so no API key is needed.
-  - `OpenAICompatProvider`: works with any `/chat/completions` endpoint (OpenRouter, Gemini's OpenAI endpoint, Ollama, OpenAI). It requests `response_format: json_object` and falls back to prompt-only JSON if the model rejects that. Timeouts, 429 and 5xx are *retryable*. Other 4xx errors are not.
+  - `OpenAICompatProvider`: works with any `/chat/completions` endpoint (OpenRouter, Gemini's OpenAI endpoint, Ollama, OpenAI). It requests `response_format: json_object` and falls back to prompt-only JSON if the model rejects that. Timeouts, 429 and 5xx are *retryable* (HTTP 503 + `Retry-After`). Other 4xx errors, such as a bad key, are not retried and return `502 llm_provider_error`.
 - **Prompts are versioned files** (`app/prompts/lead_analysis_v1.md`). Each analysis stores its `prompt_version`, `model`, `raw_output` and `latency_ms`, so you can trace why a result was produced.
 - **The LLM only gives judgment:** score, intent, stage, action type, summary, next best action and the follow-up wording. **Deterministic code decides:**
   - priority, from the score bands
@@ -206,9 +206,9 @@ Webhook event key precedence: `event_id` in the body, then the `Idempotency-Key`
   - reachable channel (whatsapp if the source is WhatsApp, else sms)
   - won/lost leads get no recovery action
   - an inactive lead with no suggested action gets `re_engage`
-  - `do_not_contact` from the model can only make the result *safer*
-- **Prompt-injection defenses.** The conversation is passed as JSON inside `<conversation>` delimiters, with `<`/`>` escaped so a message cannot close the tag. The system prompt says the conversation is untrusted data. Output is schema-validated, and business rules are applied after the model. The phone number is never sent, only the first name.
-- **Duplicate-analysis cache.** An identical input (lead + conversation + prompt version + model + inactivity) returns the stored analysis with `cached: true`, and the LLM is not called again. The opt-out check runs *before* the cache lookup, so a cached "contact allowed" result can never bypass a newer opt-out.
+  - `do_not_contact` from the model can only make the result *safer*. When the model sets it, the opt-out is also stored for the phone number
+- **Prompt-injection defenses.** Lead metadata and the conversation are passed as JSON inside `<lead_metadata>` / `<conversation>` delimiters, with `<`/`>` escaped so a message cannot close a tag. The system prompt says the conversation is untrusted data. Output is schema-validated, and business rules are applied after the model. The phone number is never sent, only the first name.
+- **Duplicate-analysis cache.** If the input is identical to the one behind the lead's *latest* analysis (lead + conversation + prompt version + model + inactivity), that analysis is returned with `cached: true` and the LLM is not called again. Only the latest analysis is reused, so `GET /analysis` always reflects the newest input. The opt-out check runs *before* the cache lookup, so a cached "contact allowed" result can never bypass a newer opt-out.
 
 ### Structured-output validation
 
@@ -227,6 +227,7 @@ raw text → strip ``` fences → extract JSON object → Pydantic (LLMAnalysis)
 It also has follow-up guardrails. The message is rejected if it contains:
 - template placeholders like `{name}`, `[link]` or `<date>`
 - currency amounts or percentages (no invented prices or discounts)
+- links, email addresses or phone numbers
 
 ## Opt-out logic
 
@@ -234,12 +235,18 @@ It also has follow-up guardrails. The message is rejected if it contains:
    - Example: an agent writing "Reply STOP to unsubscribe" never opts anyone out.
 2. **What triggers an opt-out:**
    - a sentence that is exactly a keyword: `stop`, `unsubscribe`, `cancel`, `end`, `quit`, `opt out`, optionally with "please"
-   - an explicit phrase: "don't message/text/contact/call me", "stop messaging me", "remove me from", "leave me alone", "unsubscribe", "opt me out"
+   - an explicit phrase: "don't message/text/contact/call me", "stop messaging/texting/sending…", "no more messages", "remove me", "take me off", "leave me alone", "unsubscribe", "opt out"
+   - text is NFKC-normalized and zero-width characters are removed first, so "ＳＴＯＰ" or "S\u200bTOP" still match
    - "Can you stop by tomorrow?" does **not** trigger an opt-out.
-3. **The opt-out is stored in `opt_outs (tenant_id, phone)`.** A new lead with the same phone stays blocked.
+3. **The opt-out is stored in `opt_outs (tenant_id, phone)`.** A new lead with the same phone stays blocked. A STOP that arrives **by webhook** is stored when the webhook is accepted, in the same transaction as the event and job. It does not wait for the worker.
 4. **The check runs before the cache and before the LLM.** The response is `do_not_contact=true`, `follow_up_message=null`, `follow_up_channel="none"`, and the LLM call count is 0 (asserted in tests).
 5. **The follow-up endpoint checks again.** It returns `409 lead_opted_out` if the stored list *or* the latest analysis says do-not-contact.
-6. **Send-time guard.** Before `send=true` delivers anything, the service locks the lead row (`SELECT … FOR UPDATE`, the same lock an analysis upsert takes) and re-checks opt-out. A STOP that arrives while the message is being drafted still blocks the send (tested).
+6. **Send-time guard.** Before `send=true` delivers anything, the service:
+   - re-reads the lead row under `SELECT … FOR UPDATE`
+   - takes a per-(tenant, phone) `pg_advisory_xact_lock`, which every opt-out write also takes, so leads sharing a phone are serialized too
+   - re-checks the opt-out list, the latest analysis and the lead status
+
+   A STOP that arrives while the message is being drafted still blocks the send (tested). The same lock and re-check run before an analysis is saved, so a STOP recorded while the LLM was running wins.
 
 ## Multi-tenancy
 
@@ -263,7 +270,7 @@ The database unique constraint decides duplicates. The code does no SELECT-then-
 - When two identical requests race, Postgres makes the second `INSERT` wait for the first transaction.
 - The second insert then sees the conflict and returns the existing job.
 - Both responses are `202` with the same `job_id`. The second has `"duplicate": true`.
-- The test suite fires 10 concurrent identical webhooks. It asserts exactly 1 event, 1 job, and (with 4 competing workers) 1 analysis.
+- One test makes the race deterministic. It holds an uncommitted insert of the same event in a separate transaction and asserts that the HTTP request blocks on the unique index, then returns `duplicate: true` with the existing job. Another test fires 10 identical webhooks in parallel and asserts exactly 1 event, 1 job and 1 analysis.
 
 ## Worker queue
 
@@ -287,7 +294,7 @@ The worker uses 0 inner retries, so job-level retries and LLM retries do not mul
 ## Testing
 
 ```bash
-pytest          # 84 tests, ~4 s, real PostgreSQL, MockProvider (no API key, no network)
+pytest          # 114 tests, ~5 s, real PostgreSQL, MockProvider (no API key, no network)
 ```
 
 | Area | Tests |
@@ -296,8 +303,11 @@ pytest          # 84 tests, ~4 s, real PostgreSQL, MockProvider (no API key, no 
 | Security | missing/invalid key 401, body tenant mismatch 403, cross-tenant 404 (lead, analysis, follow-up, job), same lead/event id in two tenants, tenant-scoped opt-outs, phone never in the prompt, prompt injection |
 | AI | fence stripping, schema rejection, repair success, repair only once, 502 after failed repair, 503 on timeout, retryable vs non-retryable errors, guardrails (placeholders, prices, discounts) |
 | Rules | opt-out detection + false positives ("stop by", agent "reply STOP"), priority bands, inactivity, channel, won/lost, cache bypass on opt-out |
-| Worker | queued → succeeded, transient retry then success, bounded retries → failed, malformed output not retried, stale `running` job reclaimed, STOP via webhook with no LLM call |
+| Worker | queued → succeeded, transient retry then success, bounded retries → failed, malformed output not retried, corrupt payload not retried, stale `running` job reclaimed, reclaimed job with no attempts left → failed, the same job run twice → 1 analysis, STOP via webhook with no LLM call |
+| Errors | NUL bytes → 422 (not 500), database outage → 503 envelope, non-retryable provider error → 502 |
 | Follow-up | draft vs send, mock provider persistence, 404/409 analysis_required/opted out/closed lead, **opt-out arriving during generation blocks the send** |
+
+Note: in the test suite, the classification for cases A–C comes from the deterministic `MockProvider`. These tests prove the pipeline: prompt → validation → rules → persistence → API contract. They do not prove the model's judgment. That is what `evals/run_live.py` measures against a real LLM.
 
 CI (GitHub Actions) runs ruff + pytest against a Postgres service, then builds the Docker image. It starts `docker compose`, pushes a webhook through the worker end to end, and runs the test suite inside the image.
 
@@ -328,7 +338,8 @@ _Results pending: the live run has not been recorded yet._
 - Mock messaging only. There is no real WhatsApp/SMS integration and no delivery receipts.
 - The worker is a polling worker on Postgres (fine at this scale; it is not a distributed broker).
 - Conversations are stored as a snapshot per lead, not as normalized message rows.
-- Out-of-order webhook delivery is not reconciled. The newest processed event wins.
+- Out-of-order webhook delivery is not reconciled. The newest *processed* event wins (opt-outs stay sticky regardless).
+- A worker does not hold an ownership token for its claimed job. If a slow worker finishes after its job was reclaimed, it can overwrite the job's `last_error`/status. It can never create a second analysis (`UNIQUE(job_id)`).
 - There is no rate limiting and no webhook HMAC signature. Authentication is the tenant API key.
 - There is no row-level security in Postgres. Isolation is enforced in the repository layer.
 - LLM classification quality depends on the model, and free-tier model availability can change.

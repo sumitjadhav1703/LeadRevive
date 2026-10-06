@@ -260,3 +260,51 @@ def test_health_endpoints_and_openapi(client):
         "/api/v1/webhooks/leads",
     ):
         assert p in paths
+
+
+def test_nul_character_is_a_validation_error_not_500(client):
+    r = analyze(client, payload("hello\u0000world"))
+    assert r.status_code == 422
+
+
+def test_cache_never_returns_an_older_analysis_than_latest(client, provider):
+    x = analyze(client, payload("What is the pricing for 50 users?")).json()
+    analyze(client, payload("What does your product do?"))
+    again = analyze(client, payload("What is the pricing for 50 users?")).json()
+    assert again["cached"] is False and again["id"] != x["id"]
+    latest = client.get("/api/v1/leads/lead_1024/analysis", headers=A).json()
+    assert latest["id"] == again["id"] and latest["priority"] == "high"
+
+
+def test_llm_do_not_contact_flag_is_persisted(client, provider):
+    provider.script = [
+        '{"lead_score": 5, "intent": "other", "stage": "stalled", "action_type": "none", '
+        '"summary": "Customer is annoyed.", "next_best_action": "none", '
+        '"follow_up_message": null, "do_not_contact": true}'
+    ]
+    body = analyze(client, payload("ugh, enough already", lead_id="l1")).json()
+    assert body["do_not_contact"] is True and count("opt_outs") == 1
+    later = analyze(client, payload("What is the pricing?", lead_id="l2")).json()
+    assert later["do_not_contact"] is True
+
+
+def test_non_retryable_provider_error_returns_502(client, provider):
+    provider.script = [LLMUnavailable("bad key (401)", retryable=False)]
+    r = analyze(client, payload("What is the pricing?"))
+    assert r.status_code == 502 and r.json()["error"]["code"] == "llm_provider_error"
+    assert "Retry-After" not in r.headers
+
+
+def test_database_outage_returns_503_envelope(client):
+    from sqlalchemy.exc import OperationalError
+
+    from app.auth import get_db
+    from app.main import app
+
+    def broken_db():
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    app.dependency_overrides[get_db] = broken_db
+    r = analyze(client, payload("hi"))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "database_unavailable"
+    assert "connection refused" not in r.text

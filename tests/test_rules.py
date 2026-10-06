@@ -173,3 +173,38 @@ def test_non_retryable_provider_error_is_not_retried():
     with pytest.raises(LLMUnavailable):
         run_structured(p, "sys", "user", LLMAnalysis, retries=3)
     assert p.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Stop, I'm not interested.",
+        "no thanks, stop",
+        "stop please",
+        "Stop it",
+        "stop texting",
+        "stop sending me messages",
+        "I want to opt out",
+        "remove me",
+        "take me off your list",
+        "quit messaging me",
+        "STOP STOP",
+        "stop pls",
+        "No more messages please",
+        "Not interested, stop messaging",
+        "S​TOP",
+        "ＳＴＯＰ",
+    ],
+)
+def test_opt_out_variants_detected(text):
+    assert rules.detect_opt_out(req(text)) == text
+
+
+@pytest.mark.parametrize(
+    "bad", ["Visit https://x.io", "Mail me at a@b.com", "Call +91 98765 43210 now"]
+)
+def test_follow_up_rejects_links_emails_phones(bad):
+    from app.schemas import LLMFollowUp
+
+    with pytest.raises(ValidationError):
+        LLMFollowUp(message=bad)

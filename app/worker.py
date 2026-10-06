@@ -92,8 +92,13 @@ def run_job(job: Job, provider: LLMProvider) -> None:
     except (ValidationError, AppError) as e:
         _fail_or_retry(job.id, f"invalid job payload: {e}", retryable=False)
     except IntegrityError:
-        # Another worker already stored this job's analysis (job_id is UNIQUE): nothing to do.
-        log.info("job %s already completed by another worker", job.id)
+        # Expected case: another worker already stored this job's analysis (job_id UNIQUE).
+        with SessionLocal() as db:
+            done = db.scalar(select(Job.status).where(Job.id == job.id)) == "succeeded"
+        if done:
+            log.info("job %s already completed by another worker", job.id)
+        else:
+            _fail_or_retry(job.id, "integrity error while saving analysis", retryable=False)
     except OperationalError as e:
         _fail_or_retry(job.id, f"database error: {type(e).__name__}", retryable=True)
     except Exception as e:  # unexpected bug: retry a bounded number of times, then fail

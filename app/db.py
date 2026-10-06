@@ -83,7 +83,6 @@ class LeadAnalysis(Base):
     __tablename__ = "lead_analyses"
     __table_args__ = (
         Index("ix_analyses_tenant_lead_created", "tenant_id", "lead_id", "created_at"),
-        Index("ix_analyses_tenant_input_hash", "tenant_id", "input_hash"),
     )
     id: Mapped[str] = _id()
     tenant_id: Mapped[str] = _tenant_fk()
