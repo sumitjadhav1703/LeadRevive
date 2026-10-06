@@ -5,7 +5,8 @@ the next best action and a personalized follow-up. The output is structured and 
 Webhook events are processed asynchronously through a durable PostgreSQL job queue.
 Duplicate deliveries are idempotent, and opt-out handling is deterministic.
 
-- **Swagger UI:** `http://localhost:8000/docs` (local) · Live: _see submission form_
+- **Live API / Swagger:** https://zizzet-lead-recovery.onrender.com/docs. It runs on Render's free tier with the OpenRouter free LLM. The first request after it has been idle can take about a minute while it wakes up. API keys for the demo tenants are shared privately with the submission.
+- **Local Swagger:** `http://localhost:8000/docs`
 - **Stack:** Python 3.12 · FastAPI · Pydantic v2 · SQLAlchemy 2 · PostgreSQL 16 · Alembic · httpx · pytest · ruff · Docker
 
 ---
@@ -328,6 +329,14 @@ D     PASS    3/3  score=0 low/opt_out/none   (deterministic, LLM not called)
 Free-tier routing picks the underlying model, so results can vary between runs. Each stored analysis records the exact `model` that answered.
 
 ## Deployment
+
+Deployed at https://zizzet-lead-recovery.onrender.com (`/docs`, `/healthz`, `/readyz`). A smoke test against the live deployment passed on 2026-10-07 with the OpenRouter free model:
+- A → high/purchase/send_pricing
+- B → low/information
+- C → schedule_demo
+- D → do_not_contact with no LLM call, and the follow-up returns 409
+- E → same `job_id` with `duplicate: true`, then the worker produced the analysis
+- Cross-tenant access → 404, invalid input → 422
 
 `render.yaml` is a Render Blueprint. It creates one free Docker web service (API + embedded worker) and one free Postgres database. Set these in the Render dashboard:
 - `DEMO_TENANTS`, with long random keys
