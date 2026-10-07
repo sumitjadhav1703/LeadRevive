@@ -25,6 +25,22 @@ Duplicate deliveries are idempotent, and opt-out handling is deterministic.
 | Mock messaging | `MockWhatsApp` implements a `MessagingProvider` interface. No real messages are sent |
 | Bonus | Retry with exponential backoff + jitter, LLM provider abstraction, prompt versioning, duplicate-analysis cache, Docker Compose, JSON structured logs, CI |
 
+### Screening checklist
+
+| Brief item | Where to look |
+|---|---|
+| Eval A (50 employees + pricing → high/purchase) | `tests/test_api.py`, `evals/run_live.py` |
+| Eval B (product question → low) | `tests/test_api.py`, `evals/run_live.py` |
+| Eval C (demo/call tomorrow → demo/call action) | `tests/test_api.py`, `evals/run_live.py` |
+| Eval D (STOP → do_not_contact, no follow-up) | `tests/test_api.py`, `tests/test_follow_up.py`, `app/rules.py` |
+| Eval E (same webhook twice → one job / one result) | `tests/test_webhooks_worker.py` (sequential + concurrent) |
+| Invalid input, LLM failure, malformed output, DB errors | `app/errors.py`, `app/routes.py`, `tests/test_api.py` |
+| Tenant isolation | `app/auth.py`, `app/repositories.py`, cross-tenant tests in `tests/test_api.py` |
+| Structured output (Pydantic) | `app/schemas.py` (`LLMAnalysis`), `app/llm.py` (`run_structured`) |
+| Background jobs | `app/worker.py`, `jobs` table |
+| Mock messaging provider | `app/messaging.py` |
+| `.env.example`, `requirements.txt`, Docker, deployment | repo root, `render.yaml`, live URL above |
+
 ## Architecture
 
 ```mermaid
@@ -274,6 +290,8 @@ The database unique constraint decides duplicates. The code does no SELECT-then-
 - One test makes the race deterministic. It holds an uncommitted insert of the same event in a separate transaction and asserts that the HTTP request blocks on the unique index, then returns `duplicate: true` with the existing job. Another test fires 10 identical webhooks in parallel and asserts exactly 1 event, 1 job and 1 analysis.
 
 ## Worker queue
+
+The queue lives in PostgreSQL rather than Redis/ARQ. The event and its job are written in the same transaction, so the queue can never disagree with the idempotency table, and there is no extra infrastructure to run. Moving to ARQ is listed under future improvements.
 
 - **Claim:** a short transaction selects a due job and commits it as running.
   - The query is `SELECT … WHERE (status='queued' AND run_at<=now()) OR (status='running' AND locked_at < now()-visibility_timeout) ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT 1`.
