@@ -1,4 +1,4 @@
-# Zizzet AI Lead Recovery Engine
+# LeadRevive — AI Lead Intelligence & Recovery Engine
 
 A multi-tenant FastAPI backend that analyzes lead conversations with an LLM and recommends
 the next best action and a personalized follow-up. The output is structured and validated.
